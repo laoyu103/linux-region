@@ -58,24 +58,65 @@ def ip(value):
 
 
 def dns_check():
+    # getent 走系统名称解析链路，不受 HTTP_PROXY / HTTPS_PROXY 控制。
+    # 权威端观测到的递归解析器，不一定就是 Claude HTTPS 连接使用的解析器。
     token = secrets.token_hex(12)
+    answers = []
+    lookup_ok = False
+    lookup_timeout = False
     for index in (1, 2):
         try:
-            subprocess.run(['getent', 'ahosts', f'{token}-{index}.d.ip.net.coffee'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            result = subprocess.run(
+                ['getent', 'ahosts', f'{token}-{index}.d.ip.net.coffee'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3
+            )
+            lookup_ok = lookup_ok or result.returncode == 0
+            for line in result.stdout.decode('utf-8', 'replace').splitlines():
+                fields = line.split()
+                address = ip(fields[0]) if fields else None
+                if address and address not in answers:
+                    answers.append(address)
         except FileNotFoundError:
-            return []
+            return {'servers': [], 'answers': [], 'status': '缺少 getent'}
         except subprocess.TimeoutExpired:
-            pass  # The authoritative server may already have seen this lookup.
+            lookup_timeout = True  # 超时也可能已向权威 DNS 发起查询。
+
+    servers = []
     for _ in range(2):
         time.sleep(1.5)
         values = json_get('/api/dns/result/' + token).get('dns_servers')
         if isinstance(values, list):
             servers = list(dict.fromkeys(filter(None, map(ip, values))))
             if servers:
-                return servers
-    return []
+                break
+    status = '解析成功' if lookup_ok else '解析超时' if lookup_timeout else '解析未成功'
+    return {'servers': servers, 'answers': answers[:6], 'status': status}
 
+
+def system_nameservers():
+    # WSL 的 10.255.255.254 通常是 DNS Tunneling 地址，而非真实上游。
+    try:
+        with open('/etc/resolv.conf', encoding='utf-8') as conf:
+            addresses = []
+            for line in conf:
+                parts = line.split('#', 1)[0].split()
+                if len(parts) >= 2 and parts[0] == 'nameserver':
+                    address = ip(parts[1])
+                    if address and address not in addresses:
+                        addresses.append(address)
+            return addresses[:4]
+    except OSError:
+        return []
+
+
+def is_common_fake_ip(value):
+    # Mihomo 常见 Fake-IP 地址段；仅凭地址段不能证明上游未查询。
+    try:
+        address = ipaddress.ip_address(value)
+        return (isinstance(address, ipaddress.IPv4Address) and
+                address in ipaddress.ip_network('198.18.0.0/15'))
+    except ValueError:
+        return False
 
 def text(value):
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
@@ -244,17 +285,41 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             row('  ' + text(item['name']), item.get('status_cn') or item.get('status'),
                 '32' if item.get('status') == 'operational' else '33')
 
-    section('🔍 DNS 与 UDP 检测')
-    servers = dns.result()[:8]
+    section('🔍 系统 DNS 与 UDP 检测')
+    dns_result = dns.result()
+    servers = dns_result['servers'][:8]
     load_geo(servers)
-    row('DNS 解析', '✓ 已观测到' if servers else unknown, '32')
+    resolvers = system_nameservers()
+    row('DNS 检测范围', 'getent 系统解析（独立于 HTTP 代理）')
+    row('系统 DNS 地址', ', '.join(resolvers) if resolvers else unknown)
+    if '10.255.255.254' in resolvers and 'microsoft' in platform.release().lower():
+        row('WSL DNS Tunneling', '已使用转发地址（不代表真实上游）', '90')
+    row('随机域名解析', dns_result['status'], '90')
+    answers = dns_result['answers']
+    if answers:
+        row('系统 DNS 回包', ', '.join(answers[:3]))
+        if any(is_common_fake_ip(address) for address in answers):
+            row('Fake-IP 线索', '命中 198.18.0.0/15（常见 Mihomo Fake-IP）', '32')
+    else:
+        row('系统 DNS 回包', '无可用结果', '90')
+    row('权威 DNS 观测', f'观测到 {len(servers)} 个解析器' if servers else
+        '未观测到（缓存 / Fake-IP / 超时等均可能）', '90')
     countries = [text(geo_cache[s].get('country_code')).upper() for s in servers]
-    mismatch = any(c != unknown and c != cc for c in countries) and cc != unknown
-    row('DNS 泄露线索', '⚠ 与出口国家不同' if mismatch else '未见国家差异' if
-        countries and cc != unknown and unknown not in countries else unknown, '33' if mismatch else '90')
     for server in servers:
-        row('DNS 出口', server)
+        row('递归 DNS 出口', server)
         row('DNS 服务商', joined(geo_cache[server], ('country', 'isp')))
+    if 'CN' in countries:
+        row('DNS 地区提示', '含中国解析器；需结合分流策略核实', '33')
+    elif servers and cc != unknown and any(c != unknown and c != cc for c in countries):
+        row('DNS 地区提示', '与 Claude 出口国家不同（不等于泄漏）', '90')
+    elif servers:
+        row('DNS 地区提示', '未观察到已知的国家差异', '90')
+    proxy_env = any(os.environ.get(key) for key in (
+        'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'
+    ))
+    row('curl 代理环境', '已设置（请求仍受 NO_PROXY 影响）' if proxy_env else '未设置')
+    row('DNS 泄漏结论', '仅凭本检测无法判定；需抓包 / DNS 日志', '90')
+    row('检测说明', '系统 DNS 和 Claude HTTPS 代理是不同路径', '90')
     row('UDP / WebRTC 泄露', '未测（CLI 环境）', '90')
 
 section('🖥 系统环境检测')
