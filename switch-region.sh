@@ -364,6 +364,25 @@ main() {
 
     local choice="${1:-}" region timezone target_locale
     local current_locale current_timezone current_region config
+
+    # Windows 默认 Emoji 字体通常把国旗渲染为 U S / J P / C N。
+    # WSL 优先使用常见的独立 Emoji 图标；其他 Linux 终端仍保留国旗。
+    # 手动覆盖：REGION_ICON_STYLE=flags|symbols|ascii
+    local icon_style="${REGION_ICON_STYLE:-auto}"
+    local us_icon jp_icon cn_icon
+    if [[ "$icon_style" == auto ]]; then
+        if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+            icon_style=symbols
+        else
+            icon_style=flags
+        fi
+    fi
+    case "$icon_style" in
+        flags)   us_icon='🇺🇸'; jp_icon='🇯🇵'; cn_icon='🇨🇳' ;;
+        symbols) us_icon='🗽'; jp_icon='🗾'; cn_icon='🐼' ;;
+        ascii)   us_icon='[US]'; jp_icon='[JP]'; cn_icon='[CN]' ;;
+        *)       error "REGION_ICON_STYLE 仅支持 auto、flags、symbols 或 ascii"; return 1 ;;
+    esac
     if (( $# > 1 )); then
         error "参数过多，用法：switch-region.sh [us|jp|cn|check]"
         return 1
@@ -398,9 +417,9 @@ main() {
         fi
     done
     case "$current_locale" in
-        en_US*) current_region="🇺🇸 美国 (US)" ;;
-        ja_JP*) current_region="🇯🇵 日本 (JP)" ;;
-        zh_CN*) current_region="🇨🇳 中国 (CN)" ;;
+        en_US*) current_region="$us_icon 美国 (US)" ;;
+        ja_JP*) current_region="$jp_icon 日本 (JP)" ;;
+        zh_CN*) current_region="$cn_icon 中国 (CN)" ;;
         *) current_region="🌐 其他区域" ;;
     esac
 
@@ -412,9 +431,9 @@ main() {
         info "════════════════════════════════════"
         printf '当前区域：%s\n系统时区：%s\n系统 Locale：%s\n\n' "$current_region" "$current_timezone" "$current_locale"
         info "───────── 区域环境切换 ─────────"
-        echo "  [1] 🇺🇸 美国 (US) - 洛杉矶"
-        echo "  [2] 🇯🇵 日本 (JP) - 东京"
-        echo "  [3] 🇨🇳 中国 (CN) - 上海"
+        printf "  [1] %s 美国 (US) - 洛杉矶\n" "$us_icon"
+        printf "  [2] %s 日本 (JP) - 东京\n" "$jp_icon"
+        printf "  [3] %s 中国 (CN) - 上海\n" "$cn_icon"
         info "───────── 网络环境检测 ─────────"
         echo "  [4] 🤖 Claude AI 环境检测"
         echo
@@ -437,9 +456,9 @@ main() {
     done
     case "${choice,,}" in
         4|check) claude_report; return ;;
-        1|us) region="🇺🇸 美国 (US)"; timezone=America/Los_Angeles; target_locale=en_US.UTF-8 ;;
-        2|jp) region="🇯🇵 日本 (JP)"; timezone=Asia/Tokyo; target_locale=ja_JP.UTF-8 ;;
-        3|cn) region="🇨🇳 中国 (CN)"; timezone=Asia/Shanghai; target_locale=zh_CN.UTF-8 ;;
+        1|us) region="$us_icon 美国 (US)"; timezone=America/Los_Angeles; target_locale=en_US.UTF-8 ;;
+        2|jp) region="$jp_icon 日本 (JP)"; timezone=Asia/Tokyo; target_locale=ja_JP.UTF-8 ;;
+        3|cn) region="$cn_icon 中国 (CN)"; timezone=Asia/Shanghai; target_locale=zh_CN.UTF-8 ;;
         0|exit|quit) info "👋 已退出程序。"; return 0 ;;
         *) error "无效选项，请输入 0、1、2、3、4 或 us、jp、cn、check。"; return 1 ;;
     esac
