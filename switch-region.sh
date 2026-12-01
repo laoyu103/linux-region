@@ -1,6 +1,162 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+claude_report() {
+    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+        error "环境检测需要 python3 和 curl，可用 apt 安装。"
+        return 1
+    fi
+    info "正在检测 Claude 环境，请稍候…"
+    python3 - "$current_timezone" "$current_locale" "$cyan" "$reset" <<'PYTHON'
+import concurrent.futures
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+zone, configured_locale, color, reset = sys.argv[1:]
+base = 'https://ip.net.coffee'
+unknown = '未知'
+
+
+def fetch(url):
+    # curl follows the same proxy environment as the user's shell.
+    start = time.monotonic()
+    result = subprocess.run(['curl', '-q', '-s', '--connect-timeout', '3', '-m', '7',
+                             '--max-filesize', '524288', '-w', '\n%{http_code}', url],
+                            stdout=subprocess.PIPE)
+    body, _, status = result.stdout.rpartition(b'\n')
+    elapsed = round((time.monotonic() - start) * 1000)
+    if result.returncode:
+        reason = '超时' if result.returncode == 28 else f'请求失败 (curl {result.returncode})'
+        return '', f'{reason}，{elapsed} ms'
+    return (body.decode('utf-8', 'replace') if status.startswith(b'2') else '',
+            f'HTTP {status.decode("ascii", "replace")}，{elapsed} ms')
+
+
+def json_get(path):
+    body, _ = fetch(base + path)
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ip(value):
+    try:
+        return str(ipaddress.ip_address(value)) if isinstance(value, str) and '%' not in value else None
+    except ValueError:
+        return None
+
+
+def dns_check():
+    token = secrets.token_hex(12)
+    for index in (1, 2):
+        try:
+            subprocess.run(['getent', 'ahosts', f'{token}-{index}.d.ip.net.coffee'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except FileNotFoundError:
+            return []
+        except subprocess.TimeoutExpired:
+            pass  # The authoritative server may already have seen this lookup.
+    for _ in range(2):
+        time.sleep(1.5)
+        values = json_get('/api/dns/result/' + token).get('dns_servers')
+        if isinstance(values, list):
+            servers = list(dict.fromkeys(filter(None, map(ip, values))))
+            if servers:
+                return servers
+    return []
+
+
+def text(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return unknown
+    return ''.join(c for c in str(value) if c.isprintable()).strip()[:200] or unknown
+
+
+def flag(value):
+    return '是' if value is True else '否' if value is False else unknown
+
+
+def section(title):
+    print(f'\n{color}{title}{reset}')
+
+
+def geo_label(data):
+    return ' '.join(text(data[k]) for k in ('country', 'region', 'city', 'isp') if data.get(k)) or unknown
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    dns = pool.submit(dns_check)
+    status = pool.submit(json_get, '/claude/status.json')
+    api = pool.submit(fetch, 'https://api.anthropic.com/v1/models')
+    domestic = pool.submit(fetch, 'https://myip.ipip.net')
+    cf = pool.submit(fetch, 'https://1.1.1.1/cdn-cgi/trace')
+    body, website_result = fetch('https://claude.ai/cdn-cgi/trace')
+    trace = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
+    claude_ip = ip(trace.get('ip'))
+    risk_task = pool.submit(json_get, '/api/iprisk/' + claude_ip) if claude_ip else None
+    geo_task = pool.submit(json_get, '/api/geoip/' + claude_ip) if claude_ip else None
+    cf_match = re.search(r'^ip=(\S+)', cf.result()[0], re.M)
+    cn_match = re.search(r'当前\s*IP\s*[:：]\s*([\da-fA-F:.]+)', domestic.result()[0])
+    geo = geo_task.result() if geo_task else {}
+    risk = risk_task.result() if risk_task else {}
+
+    section('网络出口')
+    print('Claude 出口 IP：', claude_ip or unknown)
+    print('Claude 出口归属：', geo_label(geo) if geo else text(trace.get('loc')))
+    print('Cloudflare 出口 IP：', (cf_match and ip(cf_match[1])) or unknown)
+    print('国内站点出口 IP（IPIP.NET）：', (cn_match and ip(cn_match[1])) or unknown)
+
+    section('Claude 出口信誉（ip.net.coffee 网段数据）')
+    print('信誉分：', text(risk.get('trust_score')), '  网段：', text(risk.get('cidr')))
+    returned_ip = ip(risk.get('ip'))
+    if returned_ip and returned_ip != claude_ip:
+        print('风险接口返回的地址：', returned_ip)
+    print('ASN：', text(risk.get('asn')), text(risk.get('asOrganization')))
+    for label, key in [('住宅', 'isResidential'), ('机房', 'is_datacenter'), ('VPN', 'is_vpn'),
+                       ('代理', 'is_proxy'), ('Tor', 'is_tor'), ('滥用记录', 'is_abuser')]:
+        print(f'{label}：{flag(risk.get(key))}')
+
+    section('Claude 连通性与服务状态')
+    print('Claude 网页 trace：', website_result)
+    print('Claude API（无凭据）：', api.result()[1])
+    service = status.result()
+    print('服务整体状态（ip.net.coffee）：', text(service.get('overall') or service.get('overall_indicator')))
+    components = service.get('components')
+    if isinstance(components, list):
+        for item in components:
+            if isinstance(item, dict) and item.get('name'):
+                print(f'  {text(item["name"])}：{text(item.get("status_cn") or item.get("status"))}')
+
+    section('系统 DNS 解析出口')
+    servers = dns.result()
+    country = text(geo.get('country_code') or trace.get('loc')).upper()
+    if servers:
+        for server, data in zip(servers[:8], pool.map(json_get, ['/api/geoip/' + s for s in servers[:8]])):
+            cc = text(data.get('country_code')).upper()
+            hint = '（与 Claude 出口国家不同）' if unknown not in (cc, country) and cc != country else ''
+            print(f'{server}  {geo_label(data)}{hint}')
+    else:
+        print('未知（未取得本次系统解析的观测结果）')
+
+section('本机环境')
+print('运行环境：', 'WSL' if 'microsoft' in platform.release().lower() else platform.system())
+print('系统时区：', text(zone), '  出口 IP 时区：', text(risk.get('timezone')))
+print('系统 Locale：', text(configured_locale), '  当前 LANG：', text(os.getenv('LANG')))
+encoding = subprocess.run(['locale', 'charmap'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+print('字符编码：', text(encoding.stdout.decode('ascii', 'replace').strip()))
+print('浏览器 WebRTC、Canvas、WebGL 和 Cookie：未测')
+PYTHON
+}
+
 main() {
     set -Eeuo pipefail
     local red='' green='' yellow='' cyan='' reset=''
@@ -17,12 +173,12 @@ main() {
     local choice="${1:-}" region timezone target_locale
     local current_locale current_timezone current_region config
     if (( $# > 1 )); then
-        error "参数过多，用法：switch-region.sh [us|jp|cn]"
+        error "参数过多，用法：switch-region.sh [us|jp|cn|check]"
         return 1
     fi
     case "${choice,,}" in
         -h|--help|help)
-            echo "用法：switch-region.sh [us|jp|cn]"
+            echo "用法：switch-region.sh [us|jp|cn|check]"
             echo "不指定参数时进入交互式菜单。"
             return 0 ;;
         0|exit|quit) return 0 ;;
@@ -66,20 +222,22 @@ main() {
         echo "  [1] 🇺🇸 美国 (US) - 洛杉矶"
         echo "  [2] 🇯🇵 日本 (JP) - 东京"
         echo "  [3] 🇨🇳 中国 (CN) - 上海"
+        echo "  [4] Claude 环境检测（只读）"
         echo "  [0] 退出程序"
         echo
-        printf '%s请输入选项 [0-3]：%s' "$yellow" "$reset"
+        printf '%s请输入选项 [0-4]：%s' "$yellow" "$reset"
         if ! read -r choice </dev/tty; then
-            error "无法读取交互输入，请直接指定 us、jp 或 cn。"
+            error "无法读取交互输入，请直接指定 us、jp、cn 或 check。"
             return 1
         fi
     fi
     case "${choice,,}" in
+        4|check) claude_report; return ;;
         1|us) region="🇺🇸 美国 (US)"; timezone=America/Los_Angeles; target_locale=en_US.UTF-8 ;;
         2|jp) region="🇯🇵 日本 (JP)"; timezone=Asia/Tokyo; target_locale=ja_JP.UTF-8 ;;
         3|cn) region="🇨🇳 中国 (CN)"; timezone=Asia/Shanghai; target_locale=zh_CN.UTF-8 ;;
         0|exit|quit) info "👋 已退出程序。"; return 0 ;;
-        *) error "无效选项，请输入 0、1、2、3 或 us、jp、cn。"; return 1 ;;
+        *) error "无效选项，请输入 0、1、2、3、4 或 us、jp、cn、check。"; return 1 ;;
     esac
 
     # 使用完整函数提权，避免 /dev/fd 在 sudo 中失效。
