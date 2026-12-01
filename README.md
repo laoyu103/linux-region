@@ -33,6 +33,28 @@ less switch-region.sh
 bash switch-region.sh
 ```
 
+## Claude 环境检测
+
+体验 `dev` 分支的交互菜单：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/dev/switch-region.sh)
+```
+
+选择 `[4] 🤖 Claude AI 环境检测` 即可查看完整报告，按 Enter 返回主菜单。报告用彩色刻度条显示第三方网段评分，并列出出口、风险标记、服务响应、DNS 和系统环境的对照结果。设置 `NO_COLOR=1` 可输出纯文本。
+
+本地只打印一次报告：
+
+```bash
+bash switch-region.sh check
+```
+
+检测使用 `curl` 和 `python3`，普通用户即可运行。报告分别显示 Claude、Cloudflare 和国内站点 IPIP.NET 看到的出口，向 ip.net.coffee 查询 Claude 出口的归属、ASN、网段信誉分和风险标签。如果风险接口返回同网段的另一个地址，报告会单独列出。查询失败或字段缺失时显示“未知”。
+
+Claude 网页和 API 各自显示 HTTP 状态与请求耗时。API 探测不携带凭据，`401` 表示请求已到达服务并被要求认证。服务整体及组件状态来自 ip.net.coffee 的状态摘要。
+
+DNS 检测使用 `getent` 解析本次生成的随机子域名，再查询权威端观测到的解析器出口。报告会提示 DNS 与 Claude 出口国家不同的情况，供检查分流配置时参考。系统环境一栏列出时区、UTC 偏移、Locale、编码和 WSL 环境。UDP 和浏览器 WebRTC 标为“未测”。
+
 ## 功能
 
 - 中文提示、Emoji 国旗、彩色菜单（支持 NO_COLOR）。
@@ -52,7 +74,7 @@ date
 
 ## 注意事项
 
-- 需要 root 或 sudo 权限；首次安装依赖需要网络。
+- 切换系统区域需要 root 或 sudo 权限；首次安装依赖需要网络。
 - 不修改 Windows 配置、网络出口 IP、DNS 或代理，也不调整系统 UTC 时钟。
 - 用户 shell 配置中的 LANG、LC_ALL、TZ 等变量可能覆盖系统默认值；WSL 时区同步也可能覆盖手动设置。
 - 美国默认使用洛杉矶时区，随夏令时变化。

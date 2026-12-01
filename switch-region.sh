@@ -1,6 +1,289 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+claude_report() {
+    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+        error "环境检测需要 python3 和 curl，可用 apt 安装。"
+        return 1
+    fi
+    info "正在检测 Claude 环境，请稍候…"
+    python3 - "$current_timezone" "$current_locale" "$cyan" "$reset" <<'PYTHON'
+import concurrent.futures
+import ipaddress
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import unicodedata
+import subprocess
+import sys
+import time
+
+zone, configured_locale, color, reset = sys.argv[1:]
+base = 'https://ip.net.coffee'
+unknown = '未知'
+
+
+def fetch(url, *options):
+    # curl follows the same proxy environment as the user's shell.
+    start = time.monotonic()
+    result = subprocess.run(['curl', '-q', '-s', '--connect-timeout', '3', '-m', '7',
+                             '--max-filesize', '524288', *options, '-w', '\n%{http_code}', url],
+                            stdout=subprocess.PIPE)
+    body, _, status = result.stdout.rpartition(b'\n')
+    elapsed = round((time.monotonic() - start) * 1000)
+    if result.returncode:
+        reason = '超时' if result.returncode == 28 else f'请求失败 (curl {result.returncode})'
+        return '', f'{reason}，{elapsed} ms'
+    return (body.decode('utf-8', 'replace') if status.startswith(b'2') else '',
+            f'HTTP {status.decode("ascii", "replace")}，{elapsed} ms')
+
+
+def json_get(path):
+    body, _ = fetch(base + path)
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ip(value):
+    try:
+        return str(ipaddress.ip_address(value)) if isinstance(value, str) and '%' not in value else None
+    except ValueError:
+        return None
+
+
+def dns_check():
+    token = secrets.token_hex(12)
+    for index in (1, 2):
+        try:
+            subprocess.run(['getent', 'ahosts', f'{token}-{index}.d.ip.net.coffee'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except FileNotFoundError:
+            return []
+        except subprocess.TimeoutExpired:
+            pass  # The authoritative server may already have seen this lookup.
+    for _ in range(2):
+        time.sleep(1.5)
+        values = json_get('/api/dns/result/' + token).get('dns_servers')
+        if isinstance(values, list):
+            servers = list(dict.fromkeys(filter(None, map(ip, values))))
+            if servers:
+                return servers
+    return []
+
+
+def text(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return unknown
+    return ''.join(c for c in str(value) if c.isprintable()).strip()[:200] or unknown
+
+
+width = min(76, shutil.get_terminal_size((76, 24)).columns)
+
+
+def paint(value, tone):
+    return f'\033[{tone}m{value}{reset}' if color and tone else value
+
+
+def cells(value):
+    return sum(2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1
+               for c in value if not unicodedata.combining(c))
+
+
+def row(label, value, tone=''):
+    value = text(value)
+    space = width - cells(label) - cells(value)
+    if space < 1 and label:
+        print(paint(label, '90'))
+        space = width - cells(value)
+    else:
+        print(paint(label, '90'), end='')
+    print(' ' * max(0, space) + paint(value, '90' if value == unknown else tone))
+
+
+def section(title):
+    print(paint('─' * width, '90'))
+    print(paint(title, '1;36'))
+
+
+def gauge(score):
+    if type(score) not in (int, float) or not 0 <= score <= 100:
+        row('信誉分', unknown)
+        return
+    rating, tone = (('信誉优异', '32') if score >= 80 else ('轻微风险', '33') if score >= 50
+                    else ('存在风险', '33') if score >= 25 else ('高风险', '31'))
+    label = f'{score:g} / 100'
+    print(paint(label, '1;' + tone) + ' ' * max(1, width - cells(label + rating)) + paint(rating, tone))
+    marker = round(score / 100 * (width - 1))
+    palette = (160, 166, 172, 178, 184, 148, 112, 76, 40, 34)
+    for i in range(width):
+        ratio = i / max(1, width - 1)
+        if i < marker:
+            tone = f'38;5;{palette[min(int(ratio * len(palette)), len(palette) - 1)]}'
+        else:
+            tone = '90'
+        print(paint('┃' if i == marker else '▉' if i < marker else '░', '1;37' if i == marker else tone), end='')
+    print()
+    scale = [' '] * width
+    for n in (0, 25, 50, 75, 100):
+        offset = min(round(n / 100 * (width - 1)), width - len(str(n)))
+        scale[offset:offset + len(str(n))] = str(n)
+    print(paint(''.join(scale), '90'))
+
+
+def joined(data, keys, separator=' · '):
+    return separator.join(text(data[k]) for k in keys if data.get(k)) or unknown
+
+
+def http_row(host, result):
+    status = re.match(r'HTTP (\d{3})，(\d+ ms)', result)
+    if not status:
+        row(host, '✗ ' + result, '31')
+        return False
+    code, elapsed = status.groups()
+    if code == '401':
+        row(host, f'✓ 可达 · 需认证 (HTTP 401)  {elapsed}', '32')
+        return True
+    ok = code.startswith('2')
+    row(host, f'{"✓ 可达" if ok else "⚠ 异常"} (HTTP {code})  {elapsed}', '32' if ok else '33')
+    return ok
+
+
+def compare(label, left, right):
+    if not left or not right or unknown in (left, right):
+        print(paint('· ' + label + '：资料不足', '90'))
+    elif left == right:
+        print(paint('✓ ' + label + '一致', '32'))
+    else:
+        print(paint('⚠ ' + label + '不同', '33'))
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    dns = pool.submit(dns_check)
+    status = pool.submit(json_get, '/claude/status.json')
+    anthropic = pool.submit(fetch, 'https://www.anthropic.com/cdn-cgi/trace')
+    ipv6 = pool.submit(fetch, 'https://api6.ipify.org', '-6')
+    api = pool.submit(fetch, 'https://api.anthropic.com/v1/models')
+    domestic = pool.submit(fetch, 'https://myip.ipip.net')
+    cf = pool.submit(fetch, 'https://1.1.1.1/cdn-cgi/trace')
+    body, website_result = fetch('https://claude.ai/cdn-cgi/trace')
+    trace = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
+    claude_ip = ip(trace.get('ip'))
+    risk_task = pool.submit(json_get, '/api/iprisk/' + claude_ip) if claude_ip else None
+    geo_task = pool.submit(json_get, '/api/geoip/' + claude_ip) if claude_ip else None
+    cf_match = re.search(r'^ip=(\S+)', cf.result()[0], re.M)
+    cn_match = re.search(r'当前\s*IP\s*[:：]\s*([\da-fA-F:.]+)', domestic.result()[0])
+    geo = geo_task.result() if geo_task else {}
+    risk = risk_task.result() if risk_task else {}
+
+    cf_ip = ip(cf_match[1]) if cf_match else None
+    cn_ip = ip(cn_match[1]) if cn_match else None
+    v6 = ip(ipv6.result()[0].strip())
+    geo_cache = {claude_ip: geo} if claude_ip else {}
+    def load_geo(addresses):
+        missing = [addr for addr in dict.fromkeys(addresses) if addr and addr not in geo_cache]
+        geo_cache.update(zip(missing, pool.map(json_get, ['/api/geoip/' + addr for addr in missing])))
+
+    load_geo([cn_ip, cf_ip])
+    print(paint('═' * min(40, width), '36'))
+    print(paint('    🤖 Claude AI 环境检测报告', '1;36'))
+    print(paint('═' * min(40, width), '36'))
+    section('🌐 出口 IP 检测')
+    for name, addr in [('国内站点出口 IPv4', cn_ip), ('Cloudflare 出口', cf_ip), ('Claude 出口', claude_ip)]:
+        data = geo_cache.get(addr, {})
+        cc = text(data.get('country_code') or (trace.get('loc') if addr and addr == claude_ip else None))
+        row(name, (('' if cc == unknown else cc.upper() + ' ') + addr) if addr else unknown)
+        if addr:
+            row('', joined(data, ('region', 'isp')), '90')
+    row('IPv6 出口', v6 if v6 and ':' in v6 else '未检测到', '90' if not v6 else '')
+
+    section('🛡 IP 信任评分')
+    gauge(risk.get('trust_score'))
+    cc = text(geo.get('country_code') or trace.get('loc')).upper() if claude_ip else unknown
+    # Verified presets from Anthropic's supported regions policy, 2026-12-01.
+    presets = {'US': '美国', 'JP': '日本', 'CN': '中国'}
+    support = {'US': '✓ 美国', 'JP': '✓ 日本', 'CN': '⚠ 中国大陆未列入支持地区'}
+    row('Claude 支持地区', support.get(cc, cc + ' · 待核对' if cc != unknown else unknown),
+        '32' if cc in ('US', 'JP') else '33' if cc == 'CN' else '90')
+
+    section('📍 Claude 出口 IP 属性')
+    row('国家地区', joined(geo, ('country_code', 'country')))
+    row('所在城市', joined(geo, ('city', 'region'), ', '))
+    hosting = risk.get('is_datacenter')
+    residential = risk.get('isResidential')
+    row('IP 属性', '机房 IP (Hosting)' if hosting is True else '住宅 IP' if residential is True else unknown,
+        '33' if hosting is True else '')
+    row('ASN', 'AS' + str(risk['asn']) if str(risk.get('asn')).isdigit() else unknown)
+    row('运营商', risk.get('asOrganization') or geo.get('isp'))
+    row('评分网段', risk.get('cidr'), '90')
+    returned_ip = ip(risk.get('ip'))
+    if returned_ip and returned_ip != claude_ip:
+        row('风险接口返回地址', returned_ip, '90')
+
+    section('🔐 IP 安全检测')
+    for label, key in [('VPN', 'is_vpn'), ('代理 (Proxy)', 'is_proxy'), ('Tor', 'is_tor'),
+                       ('机器人 (Crawler)', 'is_crawler'), ('滥用记录', 'is_abuser')]:
+        value = risk.get(key)
+        row(label, '⚠ 已标记' if value is True else '✓ 未检测到' if value is False else unknown,
+            '33' if value is True else '32')
+
+    section('⚡ Claude 可用性检测')
+    web_ok = http_row('claude.ai', website_result)
+    http_row('anthropic.com', anthropic.result()[1])
+    api_ok = http_row('api.anthropic.com', api.result()[1])
+    service = status.result()
+    indicator = service.get('overall_indicator')
+    row('Claude 服务状态', service.get('overall') or indicator, '32' if indicator == 'none' else '33')
+    for item in service.get('components') or []:
+        if isinstance(item, dict) and item.get('name'):
+            row('  ' + text(item['name']), item.get('status_cn') or item.get('status'),
+                '32' if item.get('status') == 'operational' else '33')
+
+    section('🔍 DNS 与 UDP 检测')
+    servers = dns.result()[:8]
+    load_geo(servers)
+    row('DNS 解析', '✓ 已观测到' if servers else unknown, '32')
+    countries = [text(geo_cache[s].get('country_code')).upper() for s in servers]
+    mismatch = any(c != unknown and c != cc for c in countries) and cc != unknown
+    row('DNS 泄露线索', '⚠ 与出口国家不同' if mismatch else '未见国家差异' if
+        countries and cc != unknown and unknown not in countries else unknown, '33' if mismatch else '90')
+    for server in servers:
+        row('DNS 出口', server)
+        row('DNS 服务商', joined(geo_cache[server], ('country', 'isp')))
+    row('UDP / WebRTC 泄露', '未测（CLI 环境）', '90')
+
+section('🖥 系统环境检测')
+release = platform.release().lower()
+locale_match = re.search(r'_([A-Za-z]{2})(?:[.@]|$)', configured_locale)
+locale_cc = locale_match[1].upper() if locale_match else None
+row('运行环境', 'WSL2' if 'wsl2' in release else 'WSL' if 'microsoft' in release else platform.system())
+row('系统区域', presets.get(locale_cc, locale_cc))
+row('系统时区', zone)
+row('系统 Locale', configured_locale)
+offset = time.strftime('%z')
+row('当前 UTC 偏移', 'UTC' + offset[:3] + ':' + offset[3:] if offset else unknown)
+encoding = subprocess.run(['locale', 'charmap'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+row('字符编码', encoding.stdout.decode('ascii', 'replace').strip())
+
+section('📋 综合检测结果')
+print(paint('✓ Claude 网页和 API 均可达' if web_ok and api_ok else '⚠ Claude 连通性检查有异常',
+            '32' if web_ok and api_ok else '33'))
+compare('Claude 出口与 Cloudflare 出口', claude_ip, cf_ip)
+compare('出口 IP 时区与系统时区', risk.get('timezone'), zone)
+compare('出口国家与系统 Locale 地区', cc, locale_cc)
+if hosting is True:
+    print(paint('⚠ 当前出口被标记为机房 IP', '33'))
+print(paint('═' * min(40, width), '36'))
+print(paint('✅ Claude AI 环境检测完成', '32'))
+print(paint('IP 评分及风险标记来自 ip.net.coffee。', '90'))
+PYTHON
+}
+
 main() {
     set -Eeuo pipefail
     local red='' green='' yellow='' cyan='' reset=''
@@ -17,12 +300,12 @@ main() {
     local choice="${1:-}" region timezone target_locale
     local current_locale current_timezone current_region config
     if (( $# > 1 )); then
-        error "参数过多，用法：switch-region.sh [us|jp|cn]"
+        error "参数过多，用法：switch-region.sh [us|jp|cn|check]"
         return 1
     fi
     case "${choice,,}" in
         -h|--help|help)
-            echo "用法：switch-region.sh [us|jp|cn]"
+            echo "用法：switch-region.sh [us|jp|cn|check]"
             echo "不指定参数时进入交互式菜单。"
             return 0 ;;
         0|exit|quit) return 0 ;;
@@ -57,29 +340,43 @@ main() {
     esac
 
     # 提权后的执行不会再次显示菜单。
-    if [[ -z "$choice" ]]; then
+    while [[ -z "$choice" ]]; do
         echo
         info "════════════════════════════════════"
-        info "       🌐 Linux 区域环境切换工具"
+        info "       🌐 Linux 区域环境管理工具"
         info "════════════════════════════════════"
         printf '当前区域：%s\n系统时区：%s\n系统 Locale：%s\n\n' "$current_region" "$current_timezone" "$current_locale"
+        info "───────── 区域环境切换 ─────────"
         echo "  [1] 🇺🇸 美国 (US) - 洛杉矶"
         echo "  [2] 🇯🇵 日本 (JP) - 东京"
         echo "  [3] 🇨🇳 中国 (CN) - 上海"
-        echo "  [0] 退出程序"
+        info "───────── 网络环境检测 ─────────"
+        echo "  [4] 🤖 Claude AI 环境检测"
         echo
-        printf '%s请输入选项 [0-3]：%s' "$yellow" "$reset"
+        echo "  [0] 🚪 退出程序"
+        info "════════════════════════════════════"
+        echo
+        printf '%s请输入选项 [0-4]：%s' "$yellow" "$reset"
         if ! read -r choice </dev/tty; then
-            error "无法读取交互输入，请直接指定 us、jp 或 cn。"
+            error "无法读取交互输入，请直接指定 us、jp、cn 或 check。"
             return 1
         fi
-    fi
+        case "${choice,,}" in
+            4|check)
+                claude_report || return 1
+                printf '\n%s按 Enter 键返回主菜单…%s' "$yellow" "$reset"
+                IFS= read -r </dev/tty || return 0
+                choice='' ;;
+            '') continue ;;
+        esac
+    done
     case "${choice,,}" in
+        4|check) claude_report; return ;;
         1|us) region="🇺🇸 美国 (US)"; timezone=America/Los_Angeles; target_locale=en_US.UTF-8 ;;
         2|jp) region="🇯🇵 日本 (JP)"; timezone=Asia/Tokyo; target_locale=ja_JP.UTF-8 ;;
         3|cn) region="🇨🇳 中国 (CN)"; timezone=Asia/Shanghai; target_locale=zh_CN.UTF-8 ;;
         0|exit|quit) info "👋 已退出程序。"; return 0 ;;
-        *) error "无效选项，请输入 0、1、2、3 或 us、jp、cn。"; return 1 ;;
+        *) error "无效选项，请输入 0、1、2、3、4 或 us、jp、cn、check。"; return 1 ;;
     esac
 
     # 使用完整函数提权，避免 /dev/fd 在 sudo 中失效。
