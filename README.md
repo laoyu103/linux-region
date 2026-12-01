@@ -1,2 +1,60 @@
-# linux-region
-Linux Region Environment Switcher
+# 🌐 Linux Region
+
+Linux Region Environment Switcher — Linux 区域环境一键切换工具，适用于 Debian、Ubuntu 及其衍生系统，包括 WSL。
+
+## 支持区域
+
+| 区域 | 参数 | 时区 | Locale |
+| --- | --- | --- | --- |
+| 🇺🇸 美国（洛杉矶） | `us` | `America/Los_Angeles` | `en_US.UTF-8` |
+| 🇯🇵 日本（东京） | `jp` | `Asia/Tokyo` | `ja_JP.UTF-8` |
+| 🇨🇳 中国（上海） | `cn` | `Asia/Shanghai` | `zh_CN.UTF-8` |
+
+## 一键执行
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/main/switch-region.sh)
+```
+
+直接指定区域：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/main/switch-region.sh) us
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/main/switch-region.sh) jp
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/main/switch-region.sh) cn
+```
+
+## 本地执行（推荐先审查代码）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/main/switch-region.sh -o switch-region.sh
+bash -n switch-region.sh
+less switch-region.sh
+bash switch-region.sh
+```
+
+## 功能
+
+- 中文提示、Emoji 国旗、彩色菜单（支持 NO_COLOR）。
+- 自动 sudo 提权，支持 Bash 进程替换方式执行。
+- 按需安装 locales 和 tzdata，重复切换无需反复安装。
+- 设置系统时区和默认 Locale，保留英文命令提示（LC_MESSAGES）。
+- 支持无 systemd 环境，自动识别 WSL 并提示重启。
+
+## 生效与验证
+
+普通 Linux 退出并重新登录终端；WSL 在 Windows PowerShell 中执行 `wsl --shutdown`（会停止所有运行中的 WSL 实例），然后重新进入。
+
+```bash
+locale
+date
+```
+
+## 注意事项
+
+- 需要 root 或 sudo 权限；首次安装依赖需要网络。
+- 不修改 Windows 配置、网络出口 IP、DNS 或代理，也不调整系统 UTC 时钟。
+- 用户 shell 配置中的 LANG、LC_ALL、TZ 等变量可能覆盖系统默认值；WSL 时区同步也可能覆盖手动设置。
+- 美国默认使用洛杉矶时区，随夏令时变化。
+- Emoji 显示依赖终端字体。系统包管理器输出不保证为中文。
+- 远程执行会信任仓库中的脚本，请先审查代码。脚本没有经过所有发行版的实际系统测试。
