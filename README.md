@@ -35,7 +35,15 @@ bash switch-region.sh
 
 ## Claude 环境检测
 
-在本地 `dev` 分支运行以下命令，或在交互菜单中选择 `[4] Claude 环境检测`。上面的一键执行命令读取 `main` 分支。
+体验 `dev` 分支的交互菜单：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/dev/switch-region.sh)
+```
+
+选择 `[4] 🤖 Claude AI 环境检测` 即可查看完整报告，按 Enter 返回主菜单。报告用彩色刻度条显示第三方网段评分，并列出出口、风险标记、服务响应、DNS 和系统环境的对照结果。设置 `NO_COLOR=1` 可输出纯文本。
+
+本地只打印一次报告：
 
 ```bash
 bash switch-region.sh check
@@ -45,7 +53,7 @@ bash switch-region.sh check
 
 Claude 网页和 API 各自显示 HTTP 状态与请求耗时。API 探测不携带凭据，`401` 表示请求已到达服务并被要求认证。服务整体及组件状态来自 ip.net.coffee 的状态摘要。
 
-DNS 检测使用 `getent` 解析本次生成的随机子域名，再查询权威端观测到的解析器出口。报告会提示 DNS 与 Claude 出口国家不同的情况，供检查分流配置时参考。末尾列出本机时区、Locale、编码和 WSL 环境。浏览器指纹项目仅标为“未测”。
+DNS 检测使用 `getent` 解析本次生成的随机子域名，再查询权威端观测到的解析器出口。报告会提示 DNS 与 Claude 出口国家不同的情况，供检查分流配置时参考。系统环境一栏列出时区、UTC 偏移、Locale、编码和 WSL 环境。UDP 和浏览器 WebRTC 标为“未测”。
 
 ## 功能
 
