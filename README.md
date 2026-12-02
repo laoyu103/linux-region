@@ -41,7 +41,11 @@ bash switch-region.sh
 bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/dev/switch-region.sh)
 ```
 
-选择 `[4] 🤖 Claude AI 环境检测` 即可查看完整报告，按 Enter 返回主菜单。报告用彩色刻度条显示第三方网段评分，并列出出口、风险标记、服务响应、DNS 和系统环境的对照结果。设置 `NO_COLOR=1` 可输出纯文本。
+选择 `[4] 🤖 Claude AI 环境检测` 即可查看完整报告，按 Enter 返回主菜单。
+
+检测采用并发请求和**流式输出**：脚本启动后先显示本机环境；每个独立网络检测任务完成时立即打印对应结果，慢速 DNS 或 IP 信誉接口不会挡住其他已完成项目。最终再打印综合结论。即使 stdout 被重定向，也尽量实时刷新；并发任务只由主线程输出，避免文字交错。
+
+Windows/WSL 终端可能把国旗 Emoji 显示为 `U S`、`J P`、`C N`。脚本在 WSL 中会自动将国旗替换成 🗽、🗾、🐼 等更易显示的图标；其他 Linux 环境默认使用国旗。可以通过 `REGION_ICON_STYLE=flags|symbols|ascii` 手动切换样式，例如 `REGION_ICON_STYLE=ascii bash switch-region.sh`，兼容不支持 Emoji 的终端。报告用彩色刻度条显示第三方网段评分，并列出出口、风险标记、服务响应、DNS 和系统环境的对照结果。设置 `NO_COLOR=1` 可输出纯文本。
 
 本地只打印一次报告：
 
@@ -53,7 +57,9 @@ bash switch-region.sh check
 
 Claude 网页和 API 各自显示 HTTP 状态与请求耗时。API 探测不携带凭据，`401` 表示请求已到达服务并被要求认证。服务整体及组件状态来自 ip.net.coffee 的状态摘要。
 
-DNS 检测使用 `getent` 解析本次生成的随机子域名，再查询权威端观测到的解析器出口。报告会提示 DNS 与 Claude 出口国家不同的情况，供检查分流配置时参考。系统环境一栏列出时区、UTC 偏移、Locale、编码和 WSL 环境。UDP 和浏览器 WebRTC 标为“未测”。
+DNS 检测使用 `getent` 解析本次生成的随机子域名，并查询权威端观测到的递归解析器出口。报告同时列出 `/etc/resolv.conf` 的 DNS 地址、随机域名解析结果和常见的 `198.18.0.0/15` Fake-IP 线索。WSL 的 `10.255.255.254` 会标注为 DNS Tunneling 转发地址，而不是误认为真实上游 DNS。若观察到中国解析器，会提示结合分流策略核实，但不会仅凭国家不同直接判为“DNS 泄漏”。
+
+**重要：** `getent` 走系统 DNS 解析链路，不会读取 `HTTP_PROXY` / `HTTPS_PROXY`；脚本中的 `curl` 网络探测则通常遵循代理环境变量（也可能被 `NO_PROXY` 豁免）。即使系统 DNS 获得 Fake-IP，也不能单独证明没有上游查询；即使权威端观察到异国或中国的递归 DNS，也不等于 Claude 的代理连接泄漏 DNS。因此脚本会明确标注“仅凭本检测无法判定”，如需确认 DNS 请求是否绕过预期路径，应结合抓包或代理客户端的 DNS 日志。系统环境一栏列出时区、UTC 偏移、Locale、编码和 WSL 环境。UDP 和浏览器 WebRTC 标为“未测”。
 
 ## 功能
 
