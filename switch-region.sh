@@ -7,7 +7,7 @@ claude_report() {
         return 1
     fi
     info "正在检测 Claude 环境，请稍候…"
-    python3 - "$current_timezone" "$current_locale" "$cyan" "$reset" <<'PYTHON'
+    python3 -u - "$current_timezone" "$current_locale" "$cyan" "$reset" <<'PYTHON'
 import concurrent.futures
 import ipaddress
 import json
@@ -204,125 +204,54 @@ def compare(label, left, right):
         print(paint('⚠ ' + label + '不同', '33'))
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    dns = pool.submit(dns_check)
-    status = pool.submit(json_get, '/claude/status.json')
-    anthropic = pool.submit(fetch, 'https://www.anthropic.com/cdn-cgi/trace')
-    ipv6 = pool.submit(fetch, 'https://api6.ipify.org', '-6')
-    api = pool.submit(fetch, 'https://api.anthropic.com/v1/models')
-    domestic = pool.submit(fetch, 'https://myip.ipip.net')
-    cf = pool.submit(fetch, 'https://1.1.1.1/cdn-cgi/trace')
-    body, website_result = fetch('https://claude.ai/cdn-cgi/trace')
+# 所有耗时请求并行提交；只允许主线程打印，防止任务之间输出交错。
+# 依赖 Claude 出口的信誉与归属地任务在后台等待 Claude 请求，不阻塞其他项目。
+def claude_profile(claude_future):
+    body, _ = claude_future.result()
     trace = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
-    claude_ip = ip(trace.get('ip'))
-    risk_task = pool.submit(json_get, '/api/iprisk/' + claude_ip) if claude_ip else None
-    geo_task = pool.submit(json_get, '/api/geoip/' + claude_ip) if claude_ip else None
-    cf_match = re.search(r'^ip=(\S+)', cf.result()[0], re.M)
-    cn_match = re.search(r'当前\s*IP\s*[:：]\s*([\da-fA-F:.]+)', domestic.result()[0])
-    geo = geo_task.result() if geo_task else {}
-    risk = risk_task.result() if risk_task else {}
+    address = ip(trace.get('ip'))
+    if not address:
+        return {'risk': {}, 'geo': {}}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as inner:
+        risk_future = inner.submit(json_get, '/api/iprisk/' + address)
+        geo_future = inner.submit(json_get, '/api/geoip/' + address)
+        return {'risk': risk_future.result(), 'geo': geo_future.result()}
 
-    cf_ip = ip(cf_match[1]) if cf_match else None
-    cn_ip = ip(cn_match[1]) if cn_match else None
-    v6 = ip(ipv6.result()[0].strip())
-    geo_cache = {claude_ip: geo} if claude_ip else {}
-    def load_geo(addresses):
-        missing = [addr for addr in dict.fromkeys(addresses) if addr and addr not in geo_cache]
-        geo_cache.update(zip(missing, pool.map(json_get, ['/api/geoip/' + addr for addr in missing])))
 
-    load_geo([cn_ip, cf_ip])
-    print(paint('═' * min(40, width), '36'))
-    print(paint('    🤖 Claude AI 环境检测报告', '1;36'))
-    print(paint('═' * min(40, width), '36'))
-    section('🌐 出口 IP 检测')
-    for name, addr in [('国内站点出口 IPv4', cn_ip), ('Cloudflare 出口', cf_ip), ('Claude 出口', claude_ip)]:
-        data = geo_cache.get(addr, {})
-        cc = text(data.get('country_code') or (trace.get('loc') if addr and addr == claude_ip else None))
-        row(name, (('' if cc == unknown else cc.upper() + ' ') + addr) if addr else unknown)
-        if addr:
-            row('', joined(data, ('region', 'isp')), '90')
-    row('IPv6 出口', v6 if v6 and ':' in v6 else '未检测到', '90' if not v6 else '')
+def site_ip_info(url, pattern):
+    body, _ = fetch(url)
+    match = re.search(pattern, body, re.M)
+    address = ip(match[1]) if match else None
+    return address, json_get('/api/geoip/' + address) if address else {}
 
-    section('🛡 IP 信任评分')
-    gauge(risk.get('trust_score'))
-    cc = text(geo.get('country_code') or trace.get('loc')).upper() if claude_ip else unknown
-    # Verified presets from Anthropic's supported regions policy, 2026-12-01.
-    presets = {'US': '美国', 'JP': '日本', 'CN': '中国'}
-    support = {'US': '✓ 美国', 'JP': '✓ 日本', 'CN': '⚠ 中国大陆未列入支持地区'}
-    row('Claude 支持地区', support.get(cc, cc + ' · 待核对' if cc != unknown else unknown),
-        '32' if cc in ('US', 'JP') else '33' if cc == 'CN' else '90')
 
-    section('📍 Claude 出口 IP 属性')
-    row('国家地区', joined(geo, ('country_code', 'country')))
-    row('所在城市', joined(geo, ('city', 'region'), ', '))
-    hosting = risk.get('is_datacenter')
-    residential = risk.get('isResidential')
-    row('IP 属性', '机房 IP (Hosting)' if hosting is True else '住宅 IP' if residential is True else unknown,
-        '33' if hosting is True else '')
-    row('ASN', 'AS' + str(risk['asn']) if str(risk.get('asn')).isdigit() else unknown)
-    row('运营商', risk.get('asOrganization') or geo.get('isp'))
-    row('评分网段', risk.get('cidr'), '90')
-    returned_ip = ip(risk.get('ip'))
-    if returned_ip and returned_ip != claude_ip:
-        row('风险接口返回地址', returned_ip, '90')
-
-    section('🔐 IP 安全检测')
-    for label, key in [('VPN', 'is_vpn'), ('代理 (Proxy)', 'is_proxy'), ('Tor', 'is_tor'),
-                       ('机器人 (Crawler)', 'is_crawler'), ('滥用记录', 'is_abuser')]:
-        value = risk.get(key)
-        row(label, '⚠ 已标记' if value is True else '✓ 未检测到' if value is False else unknown,
-            '33' if value is True else '32')
-
-    section('⚡ Claude 可用性检测')
-    web_ok = http_row('claude.ai', website_result)
-    http_row('anthropic.com', anthropic.result()[1])
-    api_ok = http_row('api.anthropic.com', api.result()[1])
-    service = status.result()
-    indicator = service.get('overall_indicator')
-    row('Claude 服务状态', service.get('overall') or indicator, '32' if indicator == 'none' else '33')
-    for item in service.get('components') or []:
-        if isinstance(item, dict) and item.get('name'):
-            row('  ' + text(item['name']), item.get('status_cn') or item.get('status'),
-                '32' if item.get('status') == 'operational' else '33')
-
-    section('🔍 系统 DNS 与 UDP 检测')
-    dns_result = dns.result()
-    servers = dns_result['servers'][:8]
-    load_geo(servers)
-    resolvers = system_nameservers()
-    row('DNS 检测范围', 'getent 系统解析（独立于 HTTP 代理）')
-    row('系统 DNS 地址', ', '.join(resolvers) if resolvers else unknown)
-    if '10.255.255.254' in resolvers and 'microsoft' in platform.release().lower():
-        row('WSL DNS Tunneling', '已使用转发地址（不代表真实上游）', '90')
-    row('随机域名解析', dns_result['status'], '90')
-    answers = dns_result['answers']
-    if answers:
-        row('系统 DNS 回包', ', '.join(answers[:3]))
-        if any(is_common_fake_ip(address) for address in answers):
-            row('Fake-IP 线索', '命中 198.18.0.0/15（常见 Mihomo Fake-IP）', '32')
+def observed_dns():
+    result = dns_check()
+    addresses = result['servers'][:8]
+    if addresses:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as inner:
+            geos = list(inner.map(lambda address: json_get('/api/geoip/' + address), addresses))
+        result['geo'] = dict(zip(addresses, geos))
     else:
-        row('系统 DNS 回包', '无可用结果', '90')
-    row('权威 DNS 观测', f'观测到 {len(servers)} 个解析器' if servers else
-        '未观测到（缓存 / Fake-IP / 超时等均可能）', '90')
-    countries = [text(geo_cache[s].get('country_code')).upper() for s in servers]
-    for server in servers:
-        row('递归 DNS 出口', server)
-        row('DNS 服务商', joined(geo_cache[server], ('country', 'isp')))
-    if 'CN' in countries:
-        row('DNS 地区提示', '含中国解析器；需结合分流策略核实', '33')
-    elif servers and cc != unknown and any(c != unknown and c != cc for c in countries):
-        row('DNS 地区提示', '与 Claude 出口国家不同（不等于泄漏）', '90')
-    elif servers:
-        row('DNS 地区提示', '未观察到已知的国家差异', '90')
-    proxy_env = any(os.environ.get(key) for key in (
-        'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'
-    ))
-    row('curl 代理环境', '已设置（请求仍受 NO_PROXY 影响）' if proxy_env else '未设置')
-    row('DNS 泄漏结论', '仅凭本检测无法判定；需抓包 / DNS 日志', '90')
-    row('检测说明', '系统 DNS 和 Claude HTTPS 代理是不同路径', '90')
-    row('UDP / WebRTC 泄露', '未测（CLI 环境）', '90')
+        result['geo'] = {}
+    return result
 
-section('🖥 系统环境检测')
+
+presets = {'US': '美国', 'JP': '日本', 'CN': '中国'}
+support = {'US': '✓ 美国', 'JP': '✓ 日本', 'CN': '⚠ 中国大陆未列入支持地区'}
+claude_ip, cf_ip, cn_ip = None, None, None
+geo, risk = {}, {}
+trace = {}
+website_result = ''
+web_ok = False
+api_ok = False
+hosting = None
+cc = unknown
+
+print(paint('═' * min(40, width), '36'))
+print(paint('    🤖 Claude AI 环境检测报告', '1;36'))
+print(paint('═' * min(40, width), '36'))
+section('🖥 当前系统环境')
 release = platform.release().lower()
 locale_match = re.search(r'_([A-Za-z]{2})(?:[.@]|$)', configured_locale)
 locale_cc = locale_match[1].upper() if locale_match else None
@@ -334,6 +263,138 @@ offset = time.strftime('%z')
 row('当前 UTC 偏移', 'UTC' + offset[:3] + ':' + offset[3:] if offset else unknown)
 encoding = subprocess.run(['locale', 'charmap'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 row('字符编码', encoding.stdout.decode('ascii', 'replace').strip())
+print(paint('正在并行检测；完成一项立即输出，不必等待全部结束…', '36'), flush=True)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
+    claude_future = pool.submit(fetch, 'https://claude.ai/cdn-cgi/trace')
+    jobs = {
+        claude_future: 'claude',
+        pool.submit(claude_profile, claude_future): 'profile',
+        pool.submit(site_ip_info, 'https://myip.ipip.net',
+                    r'当前\s*IP\s*[:：]\s*([\da-fA-F:.]+)'): 'domestic',
+        pool.submit(site_ip_info, 'https://1.1.1.1/cdn-cgi/trace',
+                    r'^ip=(\S+)'): 'cloudflare',
+        pool.submit(fetch, 'https://api6.ipify.org', '-6'): 'ipv6',
+        pool.submit(fetch, 'https://www.anthropic.com/cdn-cgi/trace'): 'anthropic',
+        pool.submit(fetch, 'https://api.anthropic.com/v1/models'): 'api',
+        pool.submit(json_get, '/claude/status.json'): 'status',
+        pool.submit(observed_dns): 'dns'
+    }
+    for future in concurrent.futures.as_completed(jobs):
+        kind = jobs[future]
+        try:
+            result = future.result()
+        except Exception as exc:
+            row('⚠ 检测失败 [' + kind + ']', str(exc), '33')
+            sys.stdout.flush()
+            continue
+
+        if kind == 'claude':
+            body, website_result = result
+            trace = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
+            claude_ip = ip(trace.get('ip'))
+            row('🌐 Claude 出口', (trace.get('loc', '') + ' ' + claude_ip)
+                if claude_ip else unknown, '32' if claude_ip else '33')
+            web_ok = http_row('⚡ claude.ai', website_result)
+
+        elif kind in ('domestic', 'cloudflare'):
+            address, data = result
+            label = '🌐 国内站点出口 IPv4' if kind == 'domestic' else '🌐 Cloudflare 出口'
+            region = text(data.get('country_code')) if data else unknown
+            row(label, ((region.upper() + ' ') if region != unknown else '') + address
+                if address else unknown)
+            if address:
+                row('', joined(data, ('region', 'isp')), '90')
+            if kind == 'domestic':
+                cn_ip = address
+            else:
+                cf_ip = address
+
+        elif kind == 'ipv6':
+            address = ip(result[0].strip())
+            row('🌐 IPv6 出口', address if address and ':' in address else '未检测到',
+                '90' if not address else '')
+
+        elif kind == 'profile':
+            geo, risk = result['geo'], result['risk']
+            cc = text(geo.get('country_code') or trace.get('loc')).upper() if claude_ip else unknown
+            section('🛡 Claude IP 信誉与归属')
+            gauge(risk.get('trust_score'))
+            row('Claude 支持地区', support.get(cc, cc + ' · 待核对' if cc != unknown else unknown),
+                '32' if cc in ('US', 'JP') else '33' if cc == 'CN' else '90')
+            row('国家地区', joined(geo, ('country_code', 'country')))
+            row('所在城市', joined(geo, ('city', 'region'), ', '))
+            hosting = risk.get('is_datacenter')
+            residential = risk.get('isResidential')
+            row('IP 属性', '机房 IP (Hosting)' if hosting is True
+                else '住宅 IP' if residential is True else unknown,
+                '33' if hosting is True else '')
+            row('ASN', 'AS' + str(risk['asn']) if str(risk.get('asn')).isdigit() else unknown)
+            row('运营商', risk.get('asOrganization') or geo.get('isp'))
+            row('评分网段', risk.get('cidr'), '90')
+            returned_ip = ip(risk.get('ip'))
+            if returned_ip and returned_ip != claude_ip:
+                row('风险接口返回地址', returned_ip, '90')
+            for label, key in [('VPN', 'is_vpn'), ('代理 (Proxy)', 'is_proxy'),
+                               ('Tor', 'is_tor'), ('机器人 (Crawler)', 'is_crawler'),
+                               ('滥用记录', 'is_abuser')]:
+                value = risk.get(key)
+                row(label, '⚠ 已标记' if value is True else '✓ 未检测到'
+                    if value is False else unknown, '33' if value is True else '32')
+
+        elif kind == 'anthropic':
+            http_row('⚡ anthropic.com', result[1])
+
+        elif kind == 'api':
+            api_ok = http_row('⚡ api.anthropic.com', result[1])
+
+        elif kind == 'status':
+            indicator = result.get('overall_indicator')
+            row('⚡ Claude 服务状态', result.get('overall') or indicator,
+                '32' if indicator == 'none' else '33')
+            for item in result.get('components') or []:
+                if isinstance(item, dict) and item.get('name'):
+                    row('  ' + text(item['name']), item.get('status_cn') or item.get('status'),
+                        '32' if item.get('status') == 'operational' else '33')
+
+        elif kind == 'dns':
+            section('🔍 系统 DNS 与 UDP 检测')
+            servers = result['servers'][:8]
+            geo_cache = result['geo']
+            resolvers = system_nameservers()
+            row('DNS 检测范围', 'getent 系统解析（独立于 HTTP 代理）')
+            row('系统 DNS 地址', ', '.join(resolvers) if resolvers else unknown)
+            if '10.255.255.254' in resolvers and 'microsoft' in release:
+                row('WSL DNS Tunneling', '已使用转发地址（不代表真实上游）', '90')
+            row('随机域名解析', result['status'], '90')
+            answers = result['answers']
+            if answers:
+                row('系统 DNS 回包', ', '.join(answers[:3]))
+                if any(is_common_fake_ip(address) for address in answers):
+                    row('Fake-IP 线索', '命中 198.18.0.0/15（常见 Mihomo Fake-IP）', '32')
+            else:
+                row('系统 DNS 回包', '无可用结果', '90')
+            row('权威 DNS 观测', f'观测到 {len(servers)} 个解析器' if servers else
+                '未观测到（缓存 / Fake-IP / 超时等均可能）', '90')
+            countries = [text(geo_cache.get(s, {}).get('country_code')).upper() for s in servers]
+            for server in servers:
+                row('递归 DNS 出口', server)
+                row('DNS 服务商', joined(geo_cache.get(server, {}), ('country', 'isp')))
+            if 'CN' in countries:
+                row('DNS 地区提示', '含中国解析器；需结合分流策略核实', '33')
+            elif servers and cc != unknown and any(c != unknown and c != cc for c in countries):
+                row('DNS 地区提示', '与 Claude 出口国家不同（不等于泄漏）', '90')
+            elif servers:
+                row('DNS 地区提示', '未观察到已知的国家差异', '90')
+            proxy_env = any(os.environ.get(key) for key in (
+                'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'
+            ))
+            row('curl 代理环境', '已设置（请求仍受 NO_PROXY 影响）' if proxy_env else '未设置')
+            row('DNS 泄漏结论', '仅凭本检测无法判定；需抓包 / DNS 日志', '90')
+            row('检测说明', '系统 DNS 和 Claude HTTPS 代理是不同路径', '90')
+            row('UDP / WebRTC 泄露', '未测（CLI 环境）', '90')
+
+        sys.stdout.flush()  # 即使被其他程序捕获 stdout，也实时显示已完成项目。
 
 section('📋 综合检测结果')
 print(paint('✓ Claude 网页和 API 均可达' if web_ok and api_ok else '⚠ Claude 连通性检查有异常',
@@ -346,6 +407,7 @@ if hosting is True:
 print(paint('═' * min(40, width), '36'))
 print(paint('✅ Claude AI 环境检测完成', '32'))
 print(paint('IP 评分及风险标记来自 ip.net.coffee。', '90'))
+
 PYTHON
 }
 
