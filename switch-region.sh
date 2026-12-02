@@ -211,11 +211,11 @@ def claude_profile(claude_future):
     trace = dict(line.split('=', 1) for line in body.splitlines() if '=' in line)
     address = ip(trace.get('ip'))
     if not address:
-        return {'risk': {}, 'geo': {}}
+        return {'risk': {}, 'geo': {}, 'address': None, 'trace': trace}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as inner:
         risk_future = inner.submit(json_get, '/api/iprisk/' + address)
         geo_future = inner.submit(json_get, '/api/geoip/' + address)
-        return {'risk': risk_future.result(), 'geo': geo_future.result()}
+        return {'risk': risk_future.result(), 'geo': geo_future.result(), 'address': address, 'trace': trace}
 
 
 def site_ip_info(url, pattern):
@@ -317,7 +317,9 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
 
         elif kind == 'profile':
             geo, risk = result['geo'], result['risk']
-            cc = text(geo.get('country_code') or trace.get('loc')).upper() if claude_ip else unknown
+            # as_completed 无法保证依赖任务的打印先后，独立使用 profile 返回的地址。
+            profile_ip = result['address']
+            cc = text(geo.get('country_code') or result['trace'].get('loc')).upper() if profile_ip else unknown
             section('🛡 Claude IP 信誉与归属')
             gauge(risk.get('trust_score'))
             row('Claude 支持地区', support.get(cc, cc + ' · 待核对' if cc != unknown else unknown),
@@ -333,7 +335,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
             row('运营商', risk.get('asOrganization') or geo.get('isp'))
             row('评分网段', risk.get('cidr'), '90')
             returned_ip = ip(risk.get('ip'))
-            if returned_ip and returned_ip != claude_ip:
+            if returned_ip and returned_ip != profile_ip:
                 row('风险接口返回地址', returned_ip, '90')
             for label, key in [('VPN', 'is_vpn'), ('代理 (Proxy)', 'is_proxy'),
                                ('Tor', 'is_tor'), ('机器人 (Crawler)', 'is_crawler'),
