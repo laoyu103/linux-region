@@ -43,6 +43,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/laoyu103/linux-region/dev/sw
 
 选择 `[4] 🤖 Claude AI 环境检测` 即可查看完整报告，按 Enter 返回主菜单。
 
+检测采用并发请求和**流式输出**：脚本启动后先显示本机环境；每个独立网络检测任务完成时立即打印对应结果，慢速 DNS 或 IP 信誉接口不会挡住其他已完成项目。最终再打印综合结论。即使 stdout 被重定向，也尽量实时刷新；并发任务只由主线程输出，避免文字交错。
+
 Windows/WSL 终端可能把国旗 Emoji 显示为 `U S`、`J P`、`C N`。脚本在 WSL 中会自动将国旗替换成 🗽、🗾、🐼 等更易显示的图标；其他 Linux 环境默认使用国旗。可以通过 `REGION_ICON_STYLE=flags|symbols|ascii` 手动切换样式，例如 `REGION_ICON_STYLE=ascii bash switch-region.sh`，兼容不支持 Emoji 的终端。报告用彩色刻度条显示第三方网段评分，并列出出口、风险标记、服务响应、DNS 和系统环境的对照结果。设置 `NO_COLOR=1` 可输出纯文本。
 
 本地只打印一次报告：
